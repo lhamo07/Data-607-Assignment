@@ -1,0 +1,29 @@
+---
+title: "Document classification Approach"
+auther: "Tenzin Thakuri"
+format: html
+editor: visual
+---
+
+## Approach
+
+For this project (Document Classification), I will use the SpamAssassin public email corpus from [SpamAssassin Public Corpus](https://spamassassin.apache.org/old/publiccorpus/) to build a model that predicts whether a new email is spam or ham (legitimate email).
+
+**Datasets:** - Ham dataset: `20021010_easy_ham.tar.bz2` - Spam dataset: `20021010_spam.tar.bz2`
+
+**Steps:**
+
+1.  Extract the spam and ham datasets from the downloaded files.
+2.  Combine both datasets into a single dataset and assign labels (spam or ham).
+3.  Read the email content from the file paths.
+4.  Split the dataset into 80% training data and 20% testing data using the `rsample` package.
+5.  Perform text preprocessing, including removing email headers, URLs, punctuation, and stop words, and tokenizing the email text.
+6.  Convert the processed text into a format suitable for model training.
+7.  Train a Naive Bayes classification model using the training dataset.
+8.  Evaluate the model using the testing dataset and predict whether new emails are spam or ham.
+
+## Anticipated Challenges
+
+One potential challenge is text preprocessing and tokenization because emails may contain different formats, headers, URLs, special characters, and unnecessary text.
+
+Another challenge is accurately classifying new emails as spam or ham. The model may sometimes incorrectly classify legitimate emails as spam or spam emails as legitimate.
