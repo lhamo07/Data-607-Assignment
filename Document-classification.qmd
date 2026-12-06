@@ -1,0 +1,337 @@
+---
+title: "Project4: Document Classification"
+author: "Tenzin Thakuri"
+format: html
+editor: visual
+---
+
+## Introduction
+
+For this project (Document Classification), I will use the SpamAssassin public email corpus from [SpamAssassin Public Corpus](https://spamassassin.apache.org/old/publiccorpus/) to build a model that predicts whether a new email is spam or ham (legitimate email).
+
+**Datasets:**
+
+-Ham dataset: 20021010_easy_ham.tar.bz2
+
+-Spam dataset: 20021010_spam.tar.bz2
+
+### Loading the required libraries
+
+```{r}
+library(tidyverse)          # Data manipulation and cleaning
+library(rsample)            # Splitting data into training and testing sets
+library(quanteda)           # Text analysis and document-feature matrices
+library(tidytext)            # Tokenization of email text
+library(quanteda.textmodels) # Naive Bayes classification model
+library(caret)               # Model evaluation and confusion matrix
+```
+
+## Code base
+
+```{r}
+base_url <- "https://spamassassin.apache.org/old/publiccorpus/"
+# Create a directory to store the downloaded and extracted datasets
+dir.create("data", showWarnings = FALSE)
+# Define a function to download and extract the email corpus
+get_corpus <- function(file) {
+  dest <- file.path("data", file)
+  if (!file.exists(dest)) download.file(paste0(base_url, file), dest, mode = "wb")
+    # Extract the archived email files into the data directory
+  # untar() is an R function used to extract files from a compressed archive, such as .tar, .tar.gz, or .tar.bz2.
+  untar(dest, exdir = "data")
+}
+# Download and extract the ham and spam email data set
+get_corpus("20021010_easy_ham.tar.bz2")
+get_corpus("20021010_spam.tar.bz2")
+
+ham_files  <- list.files("data/easy_ham", full.names = TRUE)
+spam_files <- list.files("data/spam",     full.names = TRUE)
+# Count numnber of emails in each dataset
+length(ham_files)
+length(spam_files)
+head(ham_files)
+head(spam_files)
+```
+
+There are 2551 ham emails and 501 spam emails.
+
+```{r}
+# Combine ham and spam files
+email_files <- bind_rows(tibble(file_path=ham_files)%>%mutate(label="ham"),
+                           tibble(file_path = spam_files) %>% mutate(label = "spam"))%>%
+    filter(basename(file_path) != "cmds")   # not an email
+
+
+```
+
+```{r}
+# read one file and return only the body
+get_body <- function(path) {
+  raw <- readChar(path, file.size(path), useBytes = TRUE) %>%
+    iconv("latin1", "UTF-8", sub = "") %>%       # avoid encoding errors
+    str_replace_all("\r\n", "\n")
+  str_replace(raw, "(?s)^.*?\n\n", "")           # drop headers (everything up to first blank line)
+}
+
+email_data <- email_files %>%
+  mutate(email_body = map_chr(file_path, get_body)) %>%
+  select(email_body,label)
+
+
+```
+
+```{r}
+# get first email body
+email_data %>% 
+  slice(1) %>% 
+  pull(email_body)
+```
+
+## Text preprocessing
+
+```{r}
+email_data <- email_data %>%
+  mutate(
+    # leading spaces and pipe characters from quoted replies
+    email_body = str_remove(email_body, "^[\\s|]+"),
+
+    clean_text = email_body %>%
+      str_to_lower() %>%
+      str_remove_all("<[^>]+>") %>%                 # HTML tags
+      str_remove_all("https?://\\S+|www\\.\\S+") %>% # URLs
+      str_remove_all("\\S+@\\S+") %>%               # email addresses
+      str_remove_all("'") %>%                       # can't -> cant
+      str_replace_all("[[:punct:]]", " ") %>%       # other punctuation -> space
+      str_remove_all("[0-9]+") %>%                  # numbers
+      str_remove_all("\\b\\w{25,}\\b") %>%          # long junk strings
+      str_squish()
+  ) %>%
+  filter(clean_text != "")                          # drop empty emails
+```
+
+Text preprocessing was performed to clean and standardize email bodies before classification. HTML tags, URLs, email addresses, punctuation, numbers, and unusually long strings were removed. All text was converted to lowercase, and extra whitespace was eliminated. Empty emails were excluded to prepare the data for tokenization and Naive Bayes classification.
+
+```{r}
+email_data %>% 
+  slice(1) %>% 
+  pull(clean_text)
+```
+
+```{r}
+# created id in email_data
+email_data <- email_data %>% mutate(id = row_number())
+```
+
+A unique id is assigned to each email to identify individual documents. These ids help keep track of emails and correctly match their actual labels with the model's predictions.
+
+## Train/test split
+
+```{r}
+# 80% for training 20% for testing
+
+set.seed(123)
+email_split<-initial_split(email_data,
+                           prop=0.80,
+                           strata=label)
+
+```
+
+```{r}
+train_data <- training(email_split)
+
+test_data <- testing(email_split)
+```
+
+```{r}
+nrow(train_data)
+nrow(test_data)
+
+
+train_data %>% count(label) %>% mutate(prop = n / sum(n))
+test_data  %>% count(label) %>% mutate(prop = n / sum(n))
+```
+
+```{r}
+train_words <- train_data %>%
+  select(id, label, clean_text) %>%
+  unnest_tokens(word, clean_text) %>%
+  anti_join(stop_words, by = "word")
+```
+
+```{r}
+train_data %>% 
+  slice(1) %>% 
+  pull(clean_text)
+```
+
+## Tokenization and document-feature matrix
+
+Tokenization breaks the email body into individual words (tokens). Common stop words, such as "the", "is", and "and", are removed because they often provide limited information for distinguishing spam from ham emails.
+
+### Training Data
+
+```{r}
+tokens_train <- train_data %>%
+  unnest_tokens(word, clean_text) %>%
+  anti_join(stop_words, by = "word")
+```
+
+```{r}
+token_counts <- tokens_train %>% count(id, label, word)
+```
+
+The document-feature matrix (DFM) represents each email as a collection of word frequencies. Each row represents an email, each column represents a unique word, and each cell contains the number of times that word appears in the email. This numerical representation allows the Naive Bayes model to analyze the text.
+
+```{r}
+dfm_train<-token_counts%>%
+    cast_dfm(document = id, term = word, value = n)
+dfm_train
+```
+
+The document IDs are used to match each training email with its correct ham or spam label. This ensures that the model receives the correct classification label for every document in the DFM.
+
+```{r}
+ids <- as.integer(docnames(dfm_train))
+y_train <- train_data$label[match(ids, train_data$id)]
+
+nrow(dfm_train) == length(y_train)   # must be TRUE
+table(y_train)
+```
+
+### Test Data
+
+The same tokenization and document-feature matrix process is applied to the testing emails.
+
+```{r}
+tokens_test <- test_data %>%
+  unnest_tokens(word, clean_text) %>%
+  anti_join(stop_words, by = "word")
+```
+
+```{r}
+token_counts_test <- tokens_test %>% count(id, label, word)
+```
+
+```{r}
+dfm_test<-token_counts_test%>%
+    cast_dfm(document = id, term = word, value = n)
+dfm_test
+```
+
+```{r}
+dfm_test <- dfm_match(
+  dfm_test,
+  features = featnames(dfm_train)
+)
+```
+
+## Train the model using Naive Bayes classifier
+
+The Naive Bayes classifier is trained using the training DFM and its corresponding email labels.
+
+```{r}
+nb <- textmodel_nb(
+  dfm_train,
+  y_train,
+  smooth = 1,           # Laplace smoothing, so unseen words don't give probability 0
+  prior = "docfreq"     # use the real ham/spam proportions as the prior
+)
+
+```
+
+```{r}
+ids_test <- as.integer(docnames(dfm_test))
+y_test   <- test_data$label[match(ids_test, test_data$id)]
+
+nrow(dfm_test) == length(y_test)   # must be TRUE
+```
+
+The trained Naive Bayes model is used to predict the categories of emails in the testing data set.
+
+```{r}
+pred <- predict(nb, newdata = dfm_test)
+
+
+```
+
+```{r}
+results <- tibble(
+  id = as.integer(docnames(dfm_test)),
+  predicted = as.character(pred)
+) %>%
+  left_join(
+    test_data %>% select(id, label),
+    by = "id"
+  ) %>%
+  rename(actual = label)
+```
+
+## Model evaluation
+
+```{r}
+class(pred);   class(y_test)
+levels(pred);  levels(y_test)
+length(pred);  length(y_test)
+sum(is.na(pred)); sum(is.na(y_test))
+table(pred, useNA = "ifany")
+table(y_test, useNA = "ifany")
+
+```
+
+The model is evaluated by comparing its predicted labels with the actual labels from the testing dataset.
+
+```{r}
+# Since y_test is character so converted it into factor
+y_test <- factor(y_test, levels = c("ham", "spam"))
+
+levels(y_test)
+table(predicted = pred, actual = y_test)
+
+confusionMatrix(pred, y_test, positive = "spam", mode = "prec_recall")
+```
+
+The model achieved 99% accuracy in classifying ham and spam emails, precision 98.97% and 96% recall. This shows that most of the emails predicted as spam were actually spam however it missed 4 actual spam emails by classifying them as ham.
+
+```{r}
+
+conf_matrix <- results %>%
+  count(actual, predicted)
+
+conf_matrix
+```
+
+```{r}
+ggplot(conf_matrix, aes(x = predicted, y = actual, fill = n)) +
+  geom_tile(color = "white", linewidth = 1) +
+  geom_text(aes(label = n), size = 6, fontface = "bold") +
+  scale_fill_gradient(low = "white", high = "steelblue") +
+  labs(
+    title = "Naive Bayes Confusion Matrix",
+    subtitle = "Spam and Ham Email Classification",
+    x = "Predicted Class",
+    y = "Actual Class",
+    fill = "Number of Emails"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    axis.text = element_text(size = 12),
+    axis.title = element_text(size = 12)
+  )
+```
+
+The confusion matrix shows that the Naive Bayes model correctly classified 509 emails as ham and 96 spam emails.\
+however it incorrectly classified 4 emails as spam and 1 ham email.
+
+## Conclusion
+
+Using the SpamAssassin public email corpus, I performed text preprocessing by extracting and cleaning the email bodies. The dataset was then split into training and testing sets using the rsample package. Both sets were tokenized, and stop words were removed to prepare the text for analysis. Document-feature matrices (DFMs) were created for both datasets and used to train a Naive Bayes classification model with the caret package.
+
+The model was evaluated using a confusion matrix and achieved promising results. It correctly classified 509 emails as ham and 96 emails as spam. However, it incorrectly classified 4 legitimate emails (ham) as spam and 1 spam email as ham. The model achieved an overall accuracy of approximately 99%, precision of 98.97%, and recall of 96%.
+
+Overall, the Naive Bayes classifier performed well in distinguishing spam emails from legitimate emails.
+
+**Citation**
+
+Anthropic. (2026). Claude Sonnet 5.5 \[Large language model\]. <https://claude.ai>\
+<https://claude.ai/share/21432316-61c5-4971-be3d-03eaeabacea1>
